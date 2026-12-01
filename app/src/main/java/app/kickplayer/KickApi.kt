@@ -15,7 +15,9 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -158,71 +160,137 @@ object KickApi {
         )
     }
 
-    // Single VOD by uuid
-    suspend fun resolveVod(context: Context, uuid: String): KickStream {
-        val json = fetchJson(context, "https://kick.com/api/v1/video/$uuid", "VOD not found.")
-        val root = parseObject(json)
-        val source = root.str("source")
-        if (source.isBlank()) {
-            throw KickException("Kick returned no video URL. The VOD may be subscriber-only or deleted.")
+    // Kick's numeric channel id, which the newer VOD API is keyed by.
+    private val channelIds = mutableMapOf<String, String>()
+
+    private suspend fun channelId(context: Context, slug: String): String {
+        channelIds[slug]?.let { return it }
+        val root = parseObject(
+            fetchJson(context, "https://kick.com/api/v2/channels/$slug", "Channel \"$slug\" not found.")
+        )
+        val id = root.opt("id")?.toString()?.takeIf { it.isNotBlank() && it != "null" }
+            ?: throw KickException("Channel \"$slug\" not found.")
+        channelIds[slug] = id
+        return id
+    }
+
+    // VODs from Kick's current API (web.kick.com), newest first.
+    private suspend fun videosForChannelId(context: Context, creatorId: String): List<JSONObject> {
+        val json = fetchJson(context, "https://web.kick.com/api/v1/channels/$creatorId/videos", "Channel not found.")
+        val root = runCatching { JSONObject(json) }.getOrNull()
+        val arr = root?.optJSONArray("data") ?: runCatching { JSONArray(json) }.getOrNull()
+            ?: throw KickException("Unexpected response from Kick.")
+        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+    }
+
+    // The newer API gives thumbnails as a srcSet ("url 1280w, url 640w, ...").
+    // Picks the size closest to 640 pixels wide, which suits list rows.
+    private fun JSONObject.vodThumb(): String? {
+        val t = optJSONObject("thumbnail")
+        t?.str("src")?.takeIf { it.startsWith("http") }?.let { return it }
+        val srcSet = t?.str("srcSet").orEmpty().ifBlank { t?.str("srcset").orEmpty() }
+        val options = srcSet.split(",").mapNotNull { part ->
+            val bits = part.trim().split(Regex("\\s+"))
+            val url = bits.firstOrNull()?.takeIf { it.startsWith("http") } ?: return@mapNotNull null
+            val width = bits.getOrNull(1)?.removeSuffix("w")?.toIntOrNull() ?: 0
+            url to width
         }
-        val stream = root.optJSONObject("livestream")
-        val channel = stream?.optJSONObject("channel")
-        val user = channel?.optJSONObject("user")
+        return options.minByOrNull { kotlin.math.abs(it.second - 640) }?.first ?: thumb()
+    }
+
+    private fun JSONObject.toKickVod(): KickVod? {
+        val id = str("id").ifBlank { optJSONObject("video").str("uuid") }.ifBlank { return null }
+        return KickVod(
+            uuid = id.lowercase(),
+            title = str("title").ifBlank { str("session_title") }.ifBlank { "Untitled" },
+            startTime = str("start_time").ifBlank { str("created_at") },
+            durationMs = optLong("duration") * 1000, // the newer API counts seconds
+            thumbnailUrl = vodThumb(),
+        )
+    }
+
+    // Single VOD by uuid. Kick's current API hands out the video link through a
+    // "playback" request; the old kick.com/api/v1/video endpoint stopped
+    // including it, which is what broke every VOD.
+    suspend fun resolveVod(context: Context, uuid: String): KickStream {
+        val playbackJson = fetchJson(
+            context,
+            "https://web.kick.com/api/v1/stream/$uuid/playback",
+            "VOD not found.",
+            postBody = """{"video_player":{"player":{}},"video_session":{},"user_session":{"non_personalised_ads":true}}""",
+        )
+        val playback = parseObject(playbackJson)
+        val creatorId = playback.optJSONObject("video_session").str("creator_id").ifBlank { null }
+
+        // Title, thumbnail, length, and streamer come from the channel's VOD list.
+        val video = creatorId?.let { id ->
+            runCatching { videosForChannelId(context, id) }.getOrNull()
+                ?.firstOrNull { it.str("id").equals(uuid, ignoreCase = true) }
+        }
+        val channel = video?.optJSONObject("channel")
         val channelSlug = channel.str("slug").ifBlank { null }
-        // VOD responses may leave out the streamer's picture; the channel has it.
-        val avatar = user.str("profile_pic").takeIf { it.startsWith("http") }
-            ?: channelSlug?.let { slug ->
-                runCatching { channelStatus(context, slug).avatarUrl }.getOrNull()
-            }
+        creatorId?.let { id -> channelSlug?.let { channelIds[it] = id } }
+
+        val url = playback.optJSONObject("playback_url").str("vod")
+        if (url.isBlank()) {
+            val problem = playback.optJSONObject("data")
+                ?.let { listOf(it.str("type"), it.str("details")).filter(String::isNotBlank).joinToString(": ") }
+            throw KickException(
+                when {
+                    video?.str("status") == "sub_only" -> "This VOD is for subscribers only."
+                    !problem.isNullOrBlank() -> "Kick couldn't play this VOD ($problem)."
+                    else -> "Kick returned no video URL. The VOD may be subscriber-only or deleted."
+                }
+            )
+        }
+        val avatar = channelSlug?.let { slug ->
+            runCatching { channelStatus(context, slug).avatarUrl }.getOrNull()
+        }
+        val vod = video?.toKickVod()
         return KickStream(
             mediaId = VOD_PREFIX + uuid,
-            playbackUrl = source,
-            title = stream.str("session_title").ifBlank { "VOD" },
-            streamer = user.str("username").ifBlank { channel.str("slug").ifBlank { "Kick" } },
+            playbackUrl = url,
+            title = vod?.title ?: "VOD",
+            streamer = channel.str("username").ifBlank { channelSlug ?: "Kick" },
             avatarUrl = avatar,
             isLive = false,
-            thumbnailUrl = stream.thumb() ?: root.thumb(),
-            durationMs = stream?.optLong("duration") ?: 0L,
+            thumbnailUrl = vod?.thumbnailUrl,
+            durationMs = vod?.durationMs ?: 0L,
             channelSlug = channelSlug,
         )
     }
 
     // Recent VODs for a channel, newest first (Kick only exposes a recent window).
     suspend fun listVods(context: Context, slug: String): List<KickVod> {
-        val json = fetchJson(context, "https://kick.com/api/v2/channels/$slug/videos", "Channel \"$slug\" not found.")
-        val arr = runCatching { JSONArray(json) }.getOrNull()
-            ?: throw KickException("Unexpected response from Kick.")
-        return (0 until arr.length()).mapNotNull { i ->
-            val item = arr.optJSONObject(i) ?: return@mapNotNull null
-            val uuid = item.optJSONObject("video").str("uuid").ifBlank { return@mapNotNull null }
-            KickVod(
-                uuid = uuid,
-                title = item.str("session_title").ifBlank { "Untitled" },
-                startTime = item.str("start_time").ifBlank { item.str("created_at") },
-                durationMs = item.optLong("duration"),
-                thumbnailUrl = item.thumb(),
-            )
-        }
+        val id = channelId(context, slug)
+        return videosForChannelId(context, id).mapNotNull { it.toKickVod() }
     }
 
     private fun parseObject(json: String): JSONObject =
         runCatching { JSONObject(json) }.getOrNull()
             ?: throw KickException("Unexpected response from Kick.")
 
-    private suspend fun fetchJson(context: Context, url: String, notFound: String): String =
-        fetchDirect(url, notFound)
-            ?: fetchViaWebView(context, url)
+    private suspend fun fetchJson(
+        context: Context, url: String, notFound: String, postBody: String? = null,
+    ): String =
+        fetchDirect(url, notFound, postBody)
+            ?: fetchViaWebView(context, url, postBody)
             ?: throw KickException("Kick blocked the request. Try again in a minute.")
 
     private fun looksLikeJson(text: String) = text.trimStart().let { it.startsWith("{") || it.startsWith("[") }
 
     // Plain HTTP request. Fast, but Cloudflare sometimes rejects it.
-    private suspend fun fetchDirect(url: String, notFound: String): String? = withContext(Dispatchers.IO) {
+    private suspend fun fetchDirect(url: String, notFound: String, postBody: String?): String? =
+        withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", USER_AGENT)
             .header("Accept", "application/json")
+            .apply {
+                if (postBody != null) {
+                    post(postBody.toRequestBody("application/json".toMediaType()))
+                }
+            }
             .build()
         runCatching {
             client.newCall(request).execute().use { response ->
@@ -233,34 +301,53 @@ object KickApi {
         }.getOrElse { if (it is KickException) throw it else null }
     }
 
-    // Fallback: load the URL in an invisible WebView, which passes Cloudflare's
-    // browser check, then read the JSON out of the page.
-    private suspend fun fetchViaWebView(context: Context, url: String): String? =
+    // Fallback: an invisible WebView, which passes Cloudflare's browser check.
+    // For a GET it loads the URL and reads the JSON off the page. For a POST it
+    // loads a page on the same site, then sends the request from inside it.
+    private suspend fun fetchViaWebView(context: Context, url: String, postBody: String?): String? =
         withContext(Dispatchers.Main) {
             withTimeoutOrNull(20_000) {
                 suspendCancellableCoroutine { cont ->
                     val webView = WebView(context.applicationContext)
                     webView.settings.javaScriptEnabled = true
                     webView.settings.userAgentString = USER_AGENT
+                    val done = { text: String ->
+                        if (looksLikeJson(text) && cont.isActive) {
+                            cont.resume(text)
+                            Handler(Looper.getMainLooper()).post { webView.destroy() }
+                        }
+                    }
+                    webView.addJavascriptInterface(object {
+                        @android.webkit.JavascriptInterface
+                        fun result(text: String) = Handler(Looper.getMainLooper()).post { done(text) }
+                    }, "KP")
                     webView.webViewClient = object : WebViewClient() {
                         override fun onPageFinished(view: WebView, pageUrl: String?) {
-                            view.evaluateJavascript(
-                                "document.body ? document.body.innerText : ''"
-                            ) { raw ->
-                                val text = JSONTokener(raw).nextValue() as? String ?: ""
-                                // A challenge page finishes loading first, then redirects;
-                                // only resume once actual JSON shows up.
-                                if (looksLikeJson(text) && cont.isActive) {
-                                    cont.resume(text)
-                                    view.destroy()
+                            if (postBody == null) {
+                                view.evaluateJavascript(
+                                    "document.body ? document.body.innerText : ''"
+                                ) { raw ->
+                                    // A challenge page finishes loading first, then redirects;
+                                    // only resume once actual JSON shows up.
+                                    done(JSONTokener(raw).nextValue() as? String ?: "")
                                 }
+                            } else {
+                                view.evaluateJavascript(
+                                    "fetch(${JSONObject.quote(url)}, {method: 'POST', " +
+                                        "headers: {'Content-Type': 'application/json', 'Accept': 'application/json'}, " +
+                                        "body: ${JSONObject.quote(postBody)}, credentials: 'include'})" +
+                                        ".then(r => r.text()).then(t => KP.result(t)).catch(() => {});",
+                                    null,
+                                )
                             }
                         }
                     }
                     cont.invokeOnCancellation {
                         Handler(Looper.getMainLooper()).post { webView.destroy() }
                     }
-                    webView.loadUrl(url)
+                    val page = if (postBody == null) url
+                    else android.net.Uri.parse(url).let { "${it.scheme}://${it.host}/" }
+                    webView.loadUrl(page)
                 }
             }
         }
